@@ -113,7 +113,7 @@ set(CMAKE_MAKEFILE_DEPENDS
   "/home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/cmake/data/share/cmake-3.31/Modules/Platform/Linux-Initialize.cmake"
   "/home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/cmake/data/share/cmake-3.31/Modules/Platform/Linux.cmake"
   "/home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/cmake/data/share/cmake-3.31/Modules/Platform/UnixPaths.cmake"
-  "/home/diac/private/mlir-aie/my_implementation/basic/fft_r4/CMakeLists.txt"
+  "/home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/CMakeLists.txt"
   "CMakeFiles/3.31.6/CMakeCCompiler.cmake"
   "CMakeFiles/3.31.6/CMakeCXXCompiler.cmake"
   "CMakeFiles/3.31.6/CMakeSystem.cmake"

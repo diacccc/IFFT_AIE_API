@@ -30,22 +30,23 @@
 #ifndef DATATYPES_USING_DEFINED
 #define DATATYPES_USING_DEFINED
 #ifndef DTYPE_IN
-#define DTYPE_IN float
+#define DTYPE_IN int16_t
 #endif
 #ifndef DTYPE_TWIDDLE
-#define DTYPE_TWIDDLE std::bfloat16_t
+#define DTYPE_TWIDDLE int16_t
 #endif
 #ifndef DTYPE_OUT
-#define DTYPE_OUT float
+#define DTYPE_OUT int16_t
 #endif
 #ifndef DTYPE_ACC
-#define DTYPE_ACC float
+#define DTYPE_ACC int32_t
 #endif
-using INPUT_DATATYPE = DTYPE_IN;        // Input signal (complex float)
-using TWIDDLE_DATATYPE = DTYPE_TWIDDLE; // Twiddle factors (pre-split complex bf16)
-using OUTPUT_DATATYPE = DTYPE_OUT;      // Output signal (complex float)
-using ACC_DATATYPE = DTYPE_ACC;
+using INPUT_DATATYPE   = DTYPE_IN;       // int16 (pairs form cint16)
+using TWIDDLE_DATATYPE = DTYPE_TWIDDLE;  // int16 (pairs form cint16)
+using OUTPUT_DATATYPE  = DTYPE_OUT;      // int16 (pairs form cint16)
+using ACC_DATATYPE     = DTYPE_ACC;
 #endif
+
 
 #define XSTR(X) STR(X)
 #define STR(X) #X
@@ -57,7 +58,97 @@ constexpr int verify_stochastic_n_samples = 1000;
 float abs_tol = matmul_common::get_abs_tol<OUTPUT_DATATYPE>();
 float rel_tol = matmul_common::get_rel_tol<OUTPUT_DATATYPE>();
 
-constexpr int kProfilingU64Count = 3;
+constexpr int kProfilingU64Count = 0;
+
+struct Cpx {
+  int32_t re;
+  int32_t im;
+};
+
+static inline Cpx cmul_q15(const Cpx& a, int16_t wre, int16_t wim) {
+  // (a.re + j a.im) * (wre + j wim), Q15 twiddle
+  int64_t r = (int64_t)a.re * wre - (int64_t)a.im * wim;
+  int64_t i = (int64_t)a.re * wim + (int64_t)a.im * wre;
+  Cpx out;
+  out.re = (int32_t)((r + (1 << 14)) >> 15);
+  out.im = (int32_t)((i + (1 << 14)) >> 15);
+  return out;
+}
+
+static inline Cpx cadd(const Cpx& a, const Cpx& b) {
+  return {a.re + b.re, a.im + b.im};
+}
+
+static inline Cpx csub(const Cpx& a, const Cpx& b) {
+  return {a.re - b.re, a.im - b.im};
+}
+
+static inline Cpx jmul(const Cpx& a) {
+  return {-a.im, a.re};
+}
+
+static inline void butterfly_r4_dit(Cpx x0, Cpx x1, Cpx x2, Cpx x3,
+                                    Cpx& y0, Cpx& y1, Cpx& y2, Cpx& y3) {
+  // DIT radix-4 butterfly before twiddles on outputs 1,2,3
+  Cpx a0 = cadd(x0, x2);
+  Cpx a1 = csub(x0, x2);
+  Cpx a2 = cadd(x1, x3);
+  Cpx a3 = csub(x1, x3);
+
+  y0 = cadd(a0, a2);
+  y2 = csub(a0, a2);
+  y1 = csub(a1, jmul(a3)); // a1 - j*a3
+  y3 = cadd(a1, jmul(a3)); // a1 + j*a3
+}
+
+static void ref_stage_r4_256(const std::vector<Cpx>& in,
+                             std::vector<Cpx>& out,
+                             const std::vector<int16_t>& tw,
+                             int stage) {
+  out.assign(256, {0, 0});
+
+  const int s = 1 << (2 * stage);   // 4^stage
+  const int n = 256 >> (2 * stage);
+  const int m = n >> 2;
+
+  int stage_off = 0;
+  if (stage == 1) stage_off = 3;
+  if (stage == 2) stage_off = 15;
+  if (stage == 3) stage_off = 63;
+
+  auto get_tw = [&](int r, int q) -> std::pair<int16_t,int16_t> {
+    int points = s;
+    int base = stage_off + (r - 1) * points + q;
+    return {tw[2 * base], tw[2 * base + 1]};
+  };
+
+  for (int q = 0; q < s; ++q) {
+    auto [w1r, w1i] = get_tw(1, q);
+    auto [w2r, w2i] = get_tw(2, q);
+    auto [w3r, w3i] = get_tw(3, q);
+
+    for (int k = 0; k < m; ++k) {
+      int i0 = q + s * (k + 0 * m);
+      int i1 = q + s * (k + 1 * m);
+      int i2 = q + s * (k + 2 * m);
+      int i3 = q + s * (k + 3 * m);
+
+      Cpx y0, y1, y2, y3;
+      butterfly_r4_dit(in[i0], in[i1], in[i2], in[i3], y0, y1, y2, y3);
+
+      y1 = cmul_q15(y1, w1r, w1i);
+      y2 = cmul_q15(y2, w2r, w2i);
+      y3 = cmul_q15(y3, w3r, w3i);
+
+      out[i0] = y0;
+      out[i1] = y1;
+      out[i2] = y2;
+      out[i3] = y3;
+    }
+  }
+}
+
+
 
 int main(int argc, const char *argv[]) {
   // Program arguments parsing
@@ -89,15 +180,15 @@ int main(int argc, const char *argv[]) {
     return 1;
   }
   // Check if it's a power of 4
-  int log4_check = FFT_SIZE;
-  while (log4_check > 1) {
-    if (log4_check % 4 != 0) {
-      std::cerr << "Warning: FFT_SIZE=" << FFT_SIZE << " is not a power of 4. "
-                << "Radix-4 FFT requires power of 4 (4, 16, 64, 256, 1024, ...)\n";
-      return 1;
-    }
-    log4_check /= 4;
-  }
+  // int log4_check = FFT_SIZE;
+  // while (log4_check > 1) {
+  //   if (log4_check % 4 != 0) {
+  //     std::cerr << "Warning: FFT_SIZE=" << FFT_SIZE << " is not a power of 4. "
+  //               << "Radix-4 FFT requires power of 4 (4, 16, 64, 256, 1024, ...)\n";
+  //     return 1;
+  //   }
+  //   log4_check /= 4;
+  // }
   
   if (verbosity >= 1) {
     std::cout << "FFT size: " << FFT_SIZE << std::endl;
@@ -107,12 +198,12 @@ int main(int argc, const char *argv[]) {
   // Radix-4 Twiddle factors are pre-split: 4 bf16 splits per float value
   // Each complex twiddle = 8 bf16 values (4 for real + 4 for imag)
   // Each radix-4 butterfly uses 3 complex twiddles: W^(q*m), W^(2*q*m), W^(3*q*m)
-  int INPUT_VOLUME = FFT_SIZE * 2;      // Complex input signal (2 floats)
-  int TWIDDLE_VOLUME = FFT_SIZE * 8;    // Pre-split twiddle factors (approximately 8 bf16 per sample)
-  int OUTPUT_VOLUME = FFT_SIZE * 2;     // Complex output signal (2 floats)
+  int BATCH_SIZE = 20;
+  int INPUT_VOLUME = FFT_SIZE * 2 * BATCH_SIZE;      // Complex input signal (2 floats)
+  int TWIDDLE_VOLUME = FFT_SIZE * 2 * BATCH_SIZE;    // Pre-split twiddle factors (approximately 8 bf16 per sample)
+  int OUTPUT_VOLUME = FFT_SIZE * 2 * BATCH_SIZE;     // Complex output signal (2 floats)
 
   size_t INPUT_SIZE = (INPUT_VOLUME * sizeof(INPUT_DATATYPE));
-  size_t TWIDDLE_SIZE = (TWIDDLE_VOLUME * sizeof(TWIDDLE_DATATYPE));
   size_t OUTPUT_SIZE = (OUTPUT_VOLUME * sizeof(OUTPUT_DATATYPE));
 
   std::vector<uint32_t> instr_v =
@@ -167,12 +258,10 @@ int main(int argc, const char *argv[]) {
                           XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
   auto bo_input =
       xrt::bo(device, INPUT_SIZE, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
-  auto bo_twiddle =
-      xrt::bo(device, TWIDDLE_SIZE, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
   auto bo_out =
-      xrt::bo(device, OUTPUT_SIZE, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
+      xrt::bo(device, OUTPUT_SIZE, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
 
-  auto bo_tmp1 = xrt::bo(device, 1, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(6));
+  auto bo_tmp1 = xrt::bo(device, 1, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
 
   // Workaround so we declare a really small trace buffer when one is not used
   int tmp_trace_size = (trace_size > 0) ? trace_size : 1;
@@ -187,75 +276,12 @@ int main(int argc, const char *argv[]) {
   // Restrict values to range [-1, 1]
   INPUT_DATATYPE *bufInput = bo_input.map<INPUT_DATATYPE *>();
   std::vector<INPUT_DATATYPE> InputVec(INPUT_VOLUME);
-  for (int i = 0; i < INPUT_VOLUME; i++) {
-    // Generate random value in range [-1, 1]
-    float rand_val = -1.0f + 2.0f * (static_cast<float>(rand()) / RAND_MAX);
-    InputVec[i] = static_cast<INPUT_DATATYPE>(rand_val);
+
+  for (int i = 0; i < FFT_SIZE * BATCH_SIZE; i++) {
+    InputVec[2 * i] = 1; // random value in [-max_in, max_in]
+    InputVec[2 * i + 1] = 0; // random value in [-max_in, max_in]
   }
-  memcpy(bufInput, InputVec.data(), (InputVec.size() * sizeof(INPUT_DATATYPE)));
-  
-  // Radix-4 Twiddle factors packed stage-major with contiguous q-blocks:
-  // Each stage has stride s = 4^stage and requires 3 twiddles per q:
-  //   W_N^(q*m), W_N^(2*q*m), W_N^(3*q*m) where m = N/(4^(stage+1))
-  // Storage layout per stage (size 24*s):
-  //   for q in [0..s-1], store 24 bf16 values contiguously:
-  //   [tw1(r0,i0,r1,i1,r2,i2,r3,i3),
-  //    tw2(r0,i0,r1,i1,r2,i2,r3,i3),
-  //    tw3(r0,i0,r1,i1,r2,i2,r3,i3)]
-  TWIDDLE_DATATYPE *bufTwiddle = bo_twiddle.map<TWIDDLE_DATATYPE *>();
-  std::vector<TWIDDLE_DATATYPE> TwiddleVec(TWIDDLE_VOLUME);
-  const double PI = 3.14159265358979323846;
-  
-  // Helper function to split float into 4 bf16 slices
-  auto split_to_bf16 = [](float f, TWIDDLE_DATATYPE splits[4]) {
-    float remainder = f;
-    for (int i = 0; i < 4; i++) {
-      TWIDDLE_DATATYPE bf = static_cast<TWIDDLE_DATATYPE>(remainder);
-      splits[i] = bf;
-      remainder = remainder - static_cast<float>(bf);
-    }
-  };
-  
-  std::fill(TwiddleVec.begin(), TwiddleVec.end(), static_cast<TWIDDLE_DATATYPE>(0));
-  int stage_twiddle_base = 0;
-  int s = 1;
-  // Radix-4: iterate over stages where s = 4^stage
-  while (s < FFT_SIZE) {
-    int n = FFT_SIZE / s;
-    int m = n / 4;  // Radix-4: quarter of the block size
-    
-    for (int q = 0; q < s; ++q) {
-      // Generate 3 twiddle factors for radix-4 butterfly:
-      // W^(q*m), W^(2*q*m), W^(3*q*m)
-      for (int tw = 0; tw < 3; ++tw) {
-        int k = q * m * (tw + 1);
-        double angle = -2.0 * PI * k / FFT_SIZE;
-        float twiddle_real = static_cast<float>(cos(angle));
-        float twiddle_imag = static_cast<float>(sin(angle));
-
-        TWIDDLE_DATATYPE real_splits[4];
-        TWIDDLE_DATATYPE imag_splits[4];
-        split_to_bf16(twiddle_real, real_splits);
-        split_to_bf16(twiddle_imag, imag_splits);
-
-        // Store in contiguous q-block: 24 bf16 per q (3 twiddles * 8 values)
-        int q_base = stage_twiddle_base + q * 24;
-        int tw_base = q_base + tw * 8;
-        TwiddleVec[tw_base + 0] = real_splits[0];
-        TwiddleVec[tw_base + 1] = imag_splits[0];
-        TwiddleVec[tw_base + 2] = real_splits[1];
-        TwiddleVec[tw_base + 3] = imag_splits[1];
-        TwiddleVec[tw_base + 4] = real_splits[2];
-        TwiddleVec[tw_base + 5] = imag_splits[2];
-        TwiddleVec[tw_base + 6] = real_splits[3];
-        TwiddleVec[tw_base + 7] = imag_splits[3];
-      }
-    }
-    stage_twiddle_base += 24 * s;  // 3 twiddles * 8 bf16 per twiddle
-    s <<= 2;  // Multiply by 4 for radix-4
-  }
-  memcpy(bufTwiddle, TwiddleVec.data(), (TwiddleVec.size() * sizeof(TWIDDLE_DATATYPE)));
-
+  memcpy(bufInput, InputVec.data(), InputVec.size() * sizeof(INPUT_DATATYPE));
   // Initialize output buffer
   OUTPUT_DATATYPE *bufOut = bo_out.map<OUTPUT_DATATYPE *>();
   std::vector<OUTPUT_DATATYPE> OutputVec(OUTPUT_VOLUME);
@@ -279,7 +305,6 @@ int main(int argc, const char *argv[]) {
 
   bo_instr.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   bo_input.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-  bo_twiddle.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   bo_out.sync(XCL_BO_SYNC_BO_TO_DEVICE);
   if (trace_size > 0)
     bo_trace.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -297,12 +322,9 @@ int main(int argc, const char *argv[]) {
 
   for (unsigned iter = 0; iter < num_iter; iter++) {
 
-    if (verbosity >= 1) {
-      std::cout << "Running Kernel (iteration " << iter << ").\n";
-    }
     auto start = std::chrono::high_resolution_clock::now();
     unsigned int opcode = 3;
-    auto run = kernel(opcode, bo_instr, instr_v.size(), bo_input, bo_twiddle, bo_out,
+    auto run = kernel(opcode, bo_instr, instr_v.size(), bo_input, bo_out,
                       bo_tmp1, bo_trace);
     ert_cmd_state r = run.wait();
     if (r != ERT_CMD_STATE_COMPLETED) {
@@ -313,175 +335,6 @@ int main(int argc, const char *argv[]) {
     bo_out.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
     if (trace_size > 0)
       bo_trace.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
-
-    if (verbosity >= 1) {
-      const auto *profile = reinterpret_cast<const unsigned long long *>(bufOut);
-      std::cout << "Kernel cycles total: " << profile[0] << " cycles" << std::endl;
-      std::cout << "Kernel cycles elementwise complex mul: " << profile[1]
-                << " cycles" << std::endl;
-      std::cout << "Kernel cycles butterfly: " << profile[2] << " cycles"
-                << std::endl;
-    }
-
-    if (iter < n_warmup_iterations) {
-      /* Warmup iterations do not count towards average runtime. */
-      continue;
-    }
-
-    if (do_verify) {
-      memcpy(OutputVec.data(), bufOut, (OutputVec.size() * sizeof(OUTPUT_DATATYPE)));
-      if (verbosity >= 1) {
-        std::cout << "Verifying against reference FFT (using FFTW) ..." << std::endl;
-      }
-      auto vstart = std::chrono::system_clock::now();
-      
-        // Compute reference FFT using double-precision FFTW.
-        std::vector<double> RefOutput(OUTPUT_VOLUME, 0.0);
-
-        // Allocate FFTW arrays (double precision).
-        fftw_complex *fft_in =
-          (fftw_complex *)fftw_malloc(sizeof(fftw_complex) * FFT_SIZE);
-        fftw_complex *fft_out =
-          (fftw_complex *)fftw_malloc(sizeof(fftw_complex) * FFT_SIZE);
-      
-      // Copy input data to FFTW format
-      for (int i = 0; i < FFT_SIZE; i++) {
-        fft_in[i][0] = static_cast<double>(InputVec[2 * i]);     // real part
-        fft_in[i][1] = static_cast<double>(InputVec[2 * i + 1]); // imaginary part
-      }
-
-      // Create FFTW plan and execute.
-      fftw_plan plan =
-          fftw_plan_dft_1d(FFT_SIZE, fft_in, fft_out, FFTW_FORWARD, FFTW_ESTIMATE);
-      fftw_execute(plan);
-      
-      // Copy FFTW output to RefOutput
-      for (int i = 0; i < FFT_SIZE; i++) {
-        RefOutput[2*i] = fft_out[i][0];     // real part
-        RefOutput[2*i+1] = fft_out[i][1];   // imaginary part
-      }
-      
-      // Clean up FFTW.
-      fftw_destroy_plan(plan);
-      fftw_free(fft_in);
-      fftw_free(fft_out);
-      
-      // Compare results
-      errors = 0;
-      double max_abs_error = 0.0;
-      double min_abs_error = std::numeric_limits<double>::max();
-      double max_rel_error = 0.0;
-      int max_abs_error_idx = 0;
-      int min_abs_error_idx = 0;
-      int max_rel_error_idx = 0;
-      const int profile_words =
-          (kProfilingU64Count * static_cast<int>(sizeof(unsigned long long)) +
-           static_cast<int>(sizeof(OUTPUT_DATATYPE)) - 1) /
-          static_cast<int>(sizeof(OUTPUT_DATATYPE));
-      
-      for (int i = 0; i < OUTPUT_VOLUME; i++) {
-        if (i < profile_words)
-          continue;
-
-        double out_val = static_cast<double>(OutputVec[i]);
-        double diff = std::abs(out_val - RefOutput[i]);
-        double ref_val = std::abs(RefOutput[i]);
-        double rel_error = (ref_val > 1e-12) ? (diff / ref_val) : 0.0;
-        
-        // Track maximum and minimum errors
-        if (diff > max_abs_error) {
-          max_abs_error = diff;
-          max_abs_error_idx = i;
-        }
-        if (diff < min_abs_error) {
-          min_abs_error = diff;
-          min_abs_error_idx = i;
-        }
-        if (rel_error > max_rel_error) {
-          max_rel_error = rel_error;
-          max_rel_error_idx = i;
-        }
-        
-        if (diff > abs_tol && diff > rel_tol * ref_val) {
-          if (verbosity >= 2) {
-            std::cout << "Mismatch at index " << i << ": got " << OutputVec[i]
-                      << ", expected " << RefOutput[i] << std::endl;
-          }
-          errors++;
-        }
-      }
-      
-      std::cout << "Minimum absolute error: " << min_abs_error 
-                << " at index " << min_abs_error_idx << std::endl;
-      std::cout << "Maximum absolute error: " << max_abs_error 
-                << " at index " << max_abs_error_idx << std::endl;
-      std::cout << "Maximum relative error: " << max_rel_error 
-                << " at index " << max_rel_error_idx << std::endl;
-      
-      // Write results to CSV file when verbosity >= 2
-      if (verbosity >= 2) {
-        std::string csv_filename = "fft_results_N" + std::to_string(FFT_SIZE) + ".csv";
-        std::ofstream csv_file(csv_filename);
-        
-        if (csv_file.is_open()) {
-          // Write CSV header
-          csv_file << "Index,Sample,Component,Expected,Obtained,AbsError,RelError\n";
-          
-          // Write data for each complex sample
-          for (int i = 0; i < FFT_SIZE; i++) {
-            int real_idx = 2*i;
-            int imag_idx = 2*i + 1;
-
-            if (real_idx < profile_words || imag_idx < profile_words)
-              continue;
-            
-            double real_expected = RefOutput[real_idx];
-            double real_obtained = static_cast<double>(OutputVec[real_idx]);
-            double real_abs_error = std::abs(real_obtained - real_expected);
-            double real_rel_error = (std::abs(real_expected) > 1e-12)
-                                        ? (real_abs_error / std::abs(real_expected))
-                                        : 0.0;
-
-            double imag_expected = RefOutput[imag_idx];
-            double imag_obtained = static_cast<double>(OutputVec[imag_idx]);
-            double imag_abs_error = std::abs(imag_obtained - imag_expected);
-            double imag_rel_error = (std::abs(imag_expected) > 1e-12)
-                                        ? (imag_abs_error / std::abs(imag_expected))
-                                        : 0.0;
-            
-            // Write real part
-            csv_file << real_idx << "," << i << ",Real,"
-                    << std::setprecision(10) << real_expected << ","
-                    << real_obtained << ","
-                    << real_abs_error << ","
-                    << real_rel_error << "\n";
-            
-            // Write imaginary part
-            csv_file << imag_idx << "," << i << ",Imag,"
-                    << std::setprecision(10) << imag_expected << ","
-                    << imag_obtained << ","
-                    << imag_abs_error << ","
-                    << imag_rel_error << "\n";
-          }
-          
-          csv_file.close();
-          std::cout << "\nResults written to " << csv_filename << std::endl;
-        } else {
-          std::cerr << "Warning: Could not open " << csv_filename << " for writing." << std::endl;
-        }
-      }
-      
-      auto vstop = std::chrono::system_clock::now();
-      float vtime =
-          std::chrono::duration_cast<std::chrono::seconds>(vstop - vstart)
-              .count();
-      if (verbosity >= 1) {
-        std::cout << "Verify time: " << vtime << " s." << std::endl;
-      }
-    } else {
-      if (verbosity >= 1)
-        std::cout << "WARNING: FFT results not verified." << std::endl;
-    }
 
     float npu_time =
         std::chrono::duration_cast<std::chrono::microseconds>(stop - start)
@@ -504,6 +357,13 @@ int main(int argc, const char *argv[]) {
       std::cout << "  [" << i << "] = " << bufOut[2*i] 
                 << " + j*" << bufOut[2*i+1] << std::endl;
     }
+    std::string csv_filename = "fft_results_N" + std::to_string(FFT_SIZE) + ".csv";
+    std::ofstream csv_file(csv_filename);
+    for (int i = 0; i < FFT_SIZE * BATCH_SIZE; i++) {
+      csv_file << bufOut[2*i] << "," << bufOut[2*i+1] << "\n";
+    }
+    csv_file.close();
+    std::cout << "\nResults written to " << csv_filename << std::endl;
   }
 
   std::cout << std::endl

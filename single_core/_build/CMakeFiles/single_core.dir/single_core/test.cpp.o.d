@@ -1,7 +1,7 @@
 CMakeFiles/single_core.dir/single_core/test.cpp.o: \
- /home/diac/private/mlir-aie/my_implementation/basic/fft_r4/single_core/test.cpp \
+ /home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/single_core/test.cpp \
  /usr/include/stdc-predef.h \
- /home/diac/private/mlir-aie/my_implementation/basic/fft_r4/single_core/../test.cpp \
+ /home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/single_core/../test.cpp \
  /home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/mlir_aie/runtime_lib/x86_64/test_lib/include/cxxopts.hpp \
  /usr/include/c++/13/algorithm /usr/include/c++/13/bits/stl_algobase.h \
  /usr/include/x86_64-linux-gnu/c++/13/bits/c++config.h \
@@ -379,6 +379,6 @@ CMakeFiles/single_core.dir/single_core/test.cpp.o: \
  /opt/xilinx/xrt/include/xrt/experimental/xrt_hw_context.h \
  /opt/xilinx/xrt/include/xrt/xrt_hw_context.h \
  /opt/xilinx/xrt/include/xrt/experimental/xrt_elf.h \
- /home/diac/private/mlir-aie/my_implementation/basic/fft_r4/single_core/../common.h \
+ /home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/single_core/../common.h \
  /home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/mlir_aie/runtime_lib/x86_64/test_lib/include/test_utils.h \
  /home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/mlir_aie/runtime_lib/x86_64/test_lib/include/cxxopts.hpp

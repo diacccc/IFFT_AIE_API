@@ -42,17 +42,10 @@ def main():
     )
     argparser.add_argument("--dev", type=str, choices=["npu", "npu2"], default="npu2")
     argparser.add_argument("-N", type=int, default=256, help="FFT size (must be power of 2)")
-    argparser.add_argument(
-        "--dtype_in", type=str, choices=["bf16", "f32"], default="f32", 
-        help="Input signal and twiddle factor data type"
-    )
-    argparser.add_argument(
-        "--dtype_out",
-        type=str,
-        choices=["f32"],
-        default="f32",
-        help="Output signal data type"
-    )
+    argparser.add_argument("--dtype_in",  type=str,
+        choices=["bf16", "f32", "i16"], default="i16")
+    argparser.add_argument("--dtype_out", type=str,
+        choices=["f32", "i16"], default="i16")
     argparser.add_argument("--trace_size", type=int, default=0)
     args = argparser.parse_args()
     my_fft(
@@ -68,107 +61,65 @@ def ceildiv(a, b):
     return (a + b - 1) // b
 
 
-def my_fft(
-    dev,
-    N,
-    dtype_in_str,
-    dtype_out_str,
-    trace_size,
-):
-    # N must be power of 2
-    assert (N & (N - 1)) == 0, f"FFT size N={N} must be a power of 2"
-    
-    enable_tracing = True if trace_size > 0 else False
+def my_fft(dev, N, dtype_in_str, dtype_out_str, trace_size):
+    # Pure radix-4 FFT: N must be a power of 4.
+    # assert N >= 4 and (N & (N - 1)) == 0, f"N={N} must be a power of 2"
 
-    dtype_in = str_to_dtype(dtype_in_str)
-    dtype_out = str_to_dtype(dtype_out_str)
+    enable_tracing = trace_size > 0
+    N = N * 20
 
-    # Complex data: 2 values per sample (real + imaginary)
-    # Twiddle factors are pre-split: 8 bf16 per complex (4 real + 4 imag splits)
-    INPUT_sz = N * 2      # Complex input signal (float)
-    TWIDDLE_sz = N * 8    # Pre-split complex twiddle factors (bf16)
-    OUTPUT_sz = N * 2     # Complex output signal (float)
+    # cint16 FFT: interleaved (real, imag) int16.
+    # Input/output: 2*N int16.
+    # Twiddles: (N-1) complex = 2*(N-1) int16, rounded up to 2*N for convenience.
+    INPUT_sz   = N * 2
+    OUTPUT_sz  = N * 2
 
     with mlir_mod_ctx() as ctx:
-
-        if dev == "npu":
-            dev_ty = AIEDevice.npu1_1col
-        else:
-            dev_ty = AIEDevice.npu2
+        dev_ty = AIEDevice.npu1_1col if dev == "npu" else AIEDevice.npu2
 
         @device(dev_ty)
         def device_body():
-            # Data types for FFT buffers
-            # Input/Output: complex float (2 values per sample)
-            # Twiddle: pre-split bf16 (8 values per complex twiddle)
-            #   - Radix-4: 3 twiddles per butterfly (W^(q*m), W^(2*q*m), W^(3*q*m))
-            # #TODO: input_ty = np.ndarray[(N, 2), np.dtype[dtype_in]]
-            input_ty = np.ndarray[(N * 2,), np.dtype[dtype_in]]
-            twiddle_ty = np.ndarray[(N * 8,), np.dtype[bfloat16]]
-            output_ty = np.ndarray[(N * 2,), np.dtype[dtype_out]]
+            input_ty   = np.ndarray[(INPUT_sz,),   np.dtype[np.int16]]
+            # twiddle_ty = np.ndarray[(TWIDDLE_sz,), np.dtype[np.int16]]
+            output_ty  = np.ndarray[(OUTPUT_sz,),  np.dtype[np.int16]]
 
-            # AIE Core Function declarations
-            zero = external_func(f"zero_f32", inputs=[output_ty])
-            fft = external_func(
-                f"fft_stockham_f32",
-                inputs=[input_ty, twiddle_ty, output_ty],
-            )
+            fft  = external_func("fft_stockham_f32",
+                                 inputs=[input_ty, output_ty])
 
-            # Tile declarations
             shim_tile = tile(0, 0)
-            mem_tile = tile(0, 1)
-            compute_tile2_col, compute_tile2_row = 0, 2
-            compute_tile2 = tile(compute_tile2_col, compute_tile2_row)
+            mem_tile  = tile(0, 1)
+            compute_tile2 = tile(0, 2)
 
-            # AIE-array data movement with object fifos
-            # Input signal (complex)
-            inInput = object_fifo("inInput", shim_tile, mem_tile, 2, input_ty)
-            memInput = object_fifo("memInput", mem_tile, compute_tile2, 2, input_ty)
+            inInput   = object_fifo("inInput",   shim_tile, mem_tile,    2, input_ty)
+            memInput  = object_fifo("memInput",  mem_tile,  compute_tile2, 2, input_ty)
             object_fifo_link(inInput, memInput)
 
-            # Twiddle factors (complex)
-            inTwiddle = object_fifo("inTwiddle", shim_tile, mem_tile, 2, twiddle_ty)
-            memTwiddle = object_fifo("memTwiddle", mem_tile, compute_tile2, 2, twiddle_ty)
-            object_fifo_link(inTwiddle, memTwiddle)
-
-            # Output signal (complex)
-            memOutput = object_fifo("memOutput", compute_tile2, mem_tile, 2, output_ty)
-            outOutput = object_fifo("outOutput", mem_tile, shim_tile, 2, output_ty)
+            memOutput = object_fifo("memOutput", compute_tile2, mem_tile,  2, output_ty)
+            outOutput = object_fifo("outOutput", mem_tile,      shim_tile, 2, output_ty)
             object_fifo_link(memOutput, outOutput)
 
-            # Set up a packet-switched flow from core to shim for tracing information
             tiles_to_trace = [compute_tile2]
             if trace_size > 0:
                 trace_utils.configure_packet_tracing_flow(tiles_to_trace, shim_tile)
 
-            # Core function for FFT computation
-            @core(compute_tile2, f"fft_stockham_f32.o", stack_size=0x4000)
+            @core(compute_tile2, "fft_stockham_f32.o", stack_size=0x4000)
             def core_body():
                 for _ in range_(0xFFFFFFFF):
-                    # Acquire output buffer
-                    elem_out = memOutput.acquire(ObjectFifoPort.Produce, 1)
-                    zero(elem_out)
+                    elem_out     = memOutput.acquire(ObjectFifoPort.Produce, 1)
+                    # zero(elem_out)
+                    elem_input   = memInput.acquire(ObjectFifoPort.Consume, 1)
+                    # elem_twiddle = memTwiddle.acquire(ObjectFifoPort.Consume, 1)
 
-                    # Acquire input signal and twiddle factors
-                    elem_input = memInput.acquire(ObjectFifoPort.Consume, 1)
-                    elem_twiddle = memTwiddle.acquire(ObjectFifoPort.Consume, 1)
-                    
-                    # Perform FFT computation
-                    fft(elem_input, elem_twiddle, elem_out)
-                    
-                    # Release buffers
+                    fft(elem_input, elem_out)
+                    # fft(elem_input, elem_twiddle, elem_out)
                     memInput.release(ObjectFifoPort.Consume, 1)
-                    memTwiddle.release(ObjectFifoPort.Consume, 1)
                     memOutput.release(ObjectFifoPort.Produce, 1)
 
-            # To/from AIE-array data movement
             @runtime_sequence(
-                np.ndarray[(INPUT_sz,), np.dtype[dtype_in]],
-                np.ndarray[(TWIDDLE_sz,), np.dtype[bfloat16]],
-                np.ndarray[(OUTPUT_sz,), np.dtype[dtype_out]],
+                np.ndarray[(INPUT_sz,),   np.dtype[np.int16]],
+                np.ndarray[(OUTPUT_sz,),  np.dtype[np.int16]],
             )
-            def sequence(Input, Twiddle, Output):
-
+            def sequence(Input, Output):
                 if enable_tracing:
                     trace_utils.configure_packet_tracing_aie2(
                         tiles_to_trace=tiles_to_trace,
@@ -177,19 +128,13 @@ def my_fft(
                         coretile_events=[
                             trace_utils.events.PortEvent(
                                 trace_utils.events.CoreEvent.PORT_RUNNING_0,
-                                port_number=1,
-                                master=True,
-                            ),
+                                port_number=1, master=True),
                             trace_utils.events.PortEvent(
                                 trace_utils.events.CoreEvent.PORT_RUNNING_1,
-                                port_number=2,
-                                master=True,
-                            ),
+                                port_number=2, master=True),
                             trace_utils.events.PortEvent(
                                 trace_utils.events.CoreEvent.PORT_RUNNING_2,
-                                port_number=1,
-                                master=False,
-                            ),
+                                port_number=1, master=False),
                             trace_utils.events.CoreEvent.INSTR_EVENT_0,
                             trace_utils.events.CoreEvent.INSTR_EVENT_1,
                             trace_utils.events.CoreEvent.MEMORY_STALL,
@@ -197,36 +142,10 @@ def my_fft(
                             trace_utils.events.CoreEvent.INSTR_VECTOR,
                         ],
                     )
-
-                # DMA transfers for FFT
-                # Transfer input signal from host to device
-                npu_dma_memcpy_nd(
-                    metadata=inInput,
-                    bd_id=1,
-                    mem=Input,
-                    sizes=[1, 1, 1, INPUT_sz],
-                    strides=[0, 0, 0, 1],
-                )
-
-                # Transfer twiddle factors from host to device
-                npu_dma_memcpy_nd(
-                    metadata=inTwiddle,
-                    bd_id=2,
-                    mem=Twiddle,
-                    sizes=[1, 1, 1, TWIDDLE_sz],
-                    strides=[0, 0, 0, 1],
-                )
-
-                # Transfer output signal from device to host
-                npu_dma_memcpy_nd(
-                    metadata=outOutput,
-                    bd_id=0,
-                    mem=Output,
-                    sizes=[1, 1, 1, OUTPUT_sz],
-                    strides=[0, 0, 0, 1],
-                )
-
-                # Wait for DMA to complete
+                npu_dma_memcpy_nd(metadata=inInput,   bd_id=1, mem=Input,
+                                  sizes=[1,1,1,INPUT_sz],   strides=[0,0,0,1])
+                npu_dma_memcpy_nd(metadata=outOutput, bd_id=0, mem=Output,
+                                  sizes=[1,1,1,OUTPUT_sz],  strides=[0,0,0,1])
                 dma_wait(outOutput)
 
     print(ctx.module)

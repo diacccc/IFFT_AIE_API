@@ -8,7 +8,7 @@ set(CMAKE_DEPENDS_LANGUAGES
 
 # The set of dependency files which are needed:
 set(CMAKE_DEPENDS_DEPENDENCY_FILES
-  "/home/diac/private/mlir-aie/my_implementation/basic/fft_r4/single_core/test.cpp" "CMakeFiles/single_core.dir/single_core/test.cpp.o" "gcc" "CMakeFiles/single_core.dir/single_core/test.cpp.o.d"
+  "/home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/single_core/test.cpp" "CMakeFiles/single_core.dir/single_core/test.cpp.o" "gcc" "CMakeFiles/single_core.dir/single_core/test.cpp.o.d"
   "" "single_core" "gcc" "CMakeFiles/single_core.dir/link.d"
   )
 

@@ -6,5 +6,5 @@ CXX_DEFINES =
 
 CXX_INCLUDES = -I/opt/xilinx/xrt/include -I/home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/mlir_aie/runtime_lib -I/home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/mlir_aie/runtime_lib/test_lib -I/home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/mlir_aie/runtime_lib/x86_64/test_lib/include
 
-CXX_FLAGS = -std=c++23 -ggdb -DDTYPE_IN=float -DDTYPE_OUT=float -DDTYPE_ACC=float -std=c++23
+CXX_FLAGS = -std=c++23 -ggdb -DDTYPE_IN=int16_t -DDTYPE_OUT=int16_t -DDTYPE_ACC=int16_t -std=c++23
 

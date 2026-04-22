@@ -15,6 +15,9 @@ targetname=single_core
 # Only Stockham FFT kernel
 kernels=fft_stockham_f32
 
+dtype_in?=i16
+dtype_out?=i16
+
 # N: FFT size (must be power of 2)
 N?=256
 target_suffix=${N}

@@ -57,10 +57,10 @@ RM = /home/diac/private/mlir-aie/ironenv/lib/python3.12/site-packages/cmake/data
 EQUALS = =
 
 # The top-level source directory on which CMake was run.
-CMAKE_SOURCE_DIR = /home/diac/private/mlir-aie/my_implementation/basic/fft_r4
+CMAKE_SOURCE_DIR = /home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API
 
 # The top-level build directory on which CMake was run.
-CMAKE_BINARY_DIR = /home/diac/private/mlir-aie/my_implementation/basic/fft_r4/single_core/_build
+CMAKE_BINARY_DIR = /home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/single_core/_build
 
 #=============================================================================
 # Targets provided globally by CMake.
@@ -87,9 +87,9 @@ rebuild_cache/fast: rebuild_cache
 
 # The main all target
 all: cmake_check_build_system
-	$(CMAKE_COMMAND) -E cmake_progress_start /home/diac/private/mlir-aie/my_implementation/basic/fft_r4/single_core/_build/CMakeFiles /home/diac/private/mlir-aie/my_implementation/basic/fft_r4/single_core/_build//CMakeFiles/progress.marks
+	$(CMAKE_COMMAND) -E cmake_progress_start /home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/single_core/_build/CMakeFiles /home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/single_core/_build//CMakeFiles/progress.marks
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 all
-	$(CMAKE_COMMAND) -E cmake_progress_start /home/diac/private/mlir-aie/my_implementation/basic/fft_r4/single_core/_build/CMakeFiles 0
+	$(CMAKE_COMMAND) -E cmake_progress_start /home/diac/private/mlir-aie/my_implementation/basic/IFFT_AIE_API/single_core/_build/CMakeFiles 0
 .PHONY : all
 
 # The main clean target
